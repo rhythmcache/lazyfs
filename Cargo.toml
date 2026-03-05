@@ -1,0 +1,32 @@
+[package]
+name = "lazyfs"
+version = "0.1.0"
+authors     = ["rhythmcache"]
+repository  = "https://github.com/rhythmcache/lazyfs"
+readme      = "README.md"
+license     = "Apache-2.0"
+homepage    = "https://github.com/rhythmcache/lazyfs"
+description = "Mount remote HTTP files locally via FUSE, fetching only what you read"
+edition = "2024"
+keywords = ["fuse", "http", "filesystem", "mount", "streaming"]
+categories = ["filesystem", "network-programming", "command-line-utilities"]
+
+
+[dependencies]
+anyhow = "1.0.102"
+clap = { version = "4.5.60", features = ["derive"] }
+env_logger = "0.11.9"
+fuser = "0.17.0"
+libc = "0.2.182"
+log = "0.4.29"
+pravaha = { version = "0.1.0", default-features = false, features = ["reqwest"] }
+
+[profile.release]
+opt-level       = 3
+lto             = "fat"
+codegen-units   = 1
+panic           = "abort"
+strip           = true
+debug           = false
+incremental     = false
+overflow-checks = false
