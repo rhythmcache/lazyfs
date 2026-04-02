@@ -1,11 +1,11 @@
 use clap::Parser;
+use dashmap::DashMap;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, Generation, INodeNo, MountOption,
     ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, Request, SessionACL,
 };
 use log::{debug, info, warn};
-use pravaha::{File as PravahaFile, FileSystem as PravahaFs, HttpFileSystem};
-use std::collections::HashMap;
+use pravaha::{File as PravahaFile, FileSystem as PravahaFs, HttpFileSystem, OpenMode};
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -27,13 +27,13 @@ struct Cli {
     #[arg(long, default_value = "262144")]
     chunk_size: u64,
 
-    /// Enable sequential read-ahead
-    #[arg(long)]
-    read_ahead: bool,
+    /// Number of chunks to prefetch ahead during sequential reads
+    #[arg(long, default_value = "3")]
+    read_ahead_chunks: usize,
 
-    /// Bytes read before read-ahead is triggered
-    #[arg(long, default_value = "131072")]
-    read_ahead_trigger: u64,
+    /// Max parallel in-flight HTTP fetches
+    #[arg(long, default_value = "8")]
+    max_parallel_fetches: usize,
 
     /// Max LRU cache entries
     #[arg(long, default_value = "64")]
@@ -88,12 +88,14 @@ struct HttpFs {
     block_size: u32,
     pravaha_fs: Arc<HttpFileSystem>,
     url: String,
-    handles: Mutex<HashMap<u64, Arc<Mutex<Box<dyn PravahaFile>>>>>,
+    // DashMap shards the lock open/read/release on different handles
+    // never block each other. Value is Arc<dyn File + Send + Sync>:
+    handles: DashMap<u64, Arc<dyn PravahaFile + Send + Sync>>,
     next_fh: Mutex<u64>,
 }
 
 impl HttpFs {
-    fn new(url: &str, fs: HttpFileSystem, chunk_size: u64) -> anyhow::Result<Self> {
+    fn new(url: &str, fs: HttpFileSystem, cli: &Cli) -> anyhow::Result<Self> {
         let filename = url
             .rsplit('/')
             .next()
@@ -102,7 +104,7 @@ impl HttpFs {
             .to_string();
 
         info!("Probing file size for '{}'", url);
-        let probe = fs.open(url, "r")?;
+        let probe = fs.open(url, OpenMode::Read)?;
         let file_size = match probe.size() {
             Some(s) => s,
             None => anyhow::bail!("Server does not provide Content-Length. Cannot mount."),
@@ -112,10 +114,10 @@ impl HttpFs {
         Ok(Self {
             filename,
             file_size,
-            block_size: chunk_size as u32,
+            block_size: cli.chunk_size as u32,
             pravaha_fs: Arc::new(fs),
             url: url.to_string(),
-            handles: Mutex::new(HashMap::new()),
+            handles: DashMap::new(),
             next_fh: Mutex::new(1),
         })
     }
@@ -183,7 +185,7 @@ impl Filesystem for HttpFs {
             reply.error(enoent());
             return;
         }
-        match self.pravaha_fs.open(&self.url, "r") {
+        match self.pravaha_fs.open(&self.url, OpenMode::Read) {
             Ok(file) => {
                 let fh = {
                     let mut next = self.next_fh.lock().unwrap();
@@ -191,11 +193,12 @@ impl Filesystem for HttpFs {
                     *next += 1;
                     fh
                 };
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(fh, Arc::new(Mutex::new(file)));
+                // Wrap in Arc so the read handler can clone it without the map lock held.
+                let shared: Arc<dyn PravahaFile + Send + Sync> = Arc::from(file);
+                self.handles.insert(fh, shared);
                 debug!("open() → fh={}", fh);
+                // FOPEN_PARALLEL_DIRECT_WRITES isn't a thing for reads, but
+                // keeping direct_io=false lets the kernel page-cache also help.
                 reply.opened(FileHandle(fh), fuser::FopenFlags::empty());
             }
             Err(e) => {
@@ -220,33 +223,36 @@ impl Filesystem for HttpFs {
             reply.error(enoent());
             return;
         }
-        let file_mutex = {
-            let map = self.handles.lock().unwrap();
-            match map.get(&fh.0) {
-                Some(f) => Arc::clone(f),
+
+        let shared = {
+            match self.handles.get(&fh.0) {
+                Some(f) => Arc::clone(&*f),
                 None => {
                     reply.error(ebadf());
                     return;
                 }
             }
         };
-        {
-            let mut file = file_mutex.lock().unwrap();
-            if let Err(e) = file.seek(offset) {
-                warn!("seek({}) failed: {}", offset, e);
-                reply.error(eio());
-                return;
+
+        // Clamp to actual file size so we never return garbage bytes.
+        let available = self.file_size.saturating_sub(offset);
+        let read_size = (size as u64).min(available) as usize;
+        if read_size == 0 {
+            reply.data(&[]);
+            return;
+        }
+
+        let mut buf = vec![0u8; read_size];
+
+        // read_at(&self, ...) — no mutex, no seek, fully concurrent.
+        match shared.read_at(offset, &mut buf) {
+            Ok(n) => {
+                debug!("read(off={}, sz={}) → {} bytes", offset, size, n);
+                reply.data(&buf[..n]);
             }
-            let mut buf = vec![0u8; size as usize];
-            match file.read(&mut buf) {
-                Ok(n) => {
-                    debug!("read(off={}, sz={}) → {} bytes", offset, size, n);
-                    reply.data(&buf[..n]);
-                }
-                Err(e) => {
-                    warn!("read failed: {}", e);
-                    reply.error(eio());
-                }
+            Err(e) => {
+                warn!("read_at(off={}, sz={}) failed: {}", offset, size, e);
+                reply.error(eio());
             }
         }
     }
@@ -272,7 +278,7 @@ impl Filesystem for HttpFs {
         _flush: bool,
         reply: fuser::ReplyEmpty,
     ) {
-        self.handles.lock().unwrap().remove(&fh.0);
+        self.handles.remove(&fh.0);
         debug!("release(fh={})", fh.0);
         reply.ok();
     }
@@ -309,8 +315,8 @@ fn main() -> anyhow::Result<()> {
 
     let pravaha_fs = HttpFileSystem::builder()
         .chunk_size(cli.chunk_size)
-        .read_ahead(cli.read_ahead)
-        .read_ahead_trigger(cli.read_ahead_trigger)
+        .read_ahead_chunks(cli.read_ahead_chunks)
+        .max_parallel_fetches(cli.max_parallel_fetches)
         .cache_max_entries(cli.cache_max_entries)
         .cache_max_bytes(cli.cache_max_bytes)
         .retry_max_attempts(cli.retry_attempts)
@@ -321,7 +327,7 @@ fn main() -> anyhow::Result<()> {
         .idle_timeout(Duration::from_millis(cli.idle_timeout))
         .build();
 
-    let fs = HttpFs::new(&cli.url, pravaha_fs, cli.chunk_size)?;
+    let fs = HttpFs::new(&cli.url, pravaha_fs, &cli)?;
 
     info!(
         "Mounting '{}' at '{}' (file: '{}')",
@@ -331,7 +337,7 @@ fn main() -> anyhow::Result<()> {
     let mut opts = Config::default();
     opts.mount_options = vec![MountOption::RO, MountOption::FSName("httpfs".to_string())];
     opts.acl = SessionACL::Owner;
-    opts.n_threads = None;
+    opts.n_threads = None; // let fuser use its default thread pool
     opts.clone_fd = false;
 
     fuser::mount2(fs, &cli.mountpoint, &opts)?;
